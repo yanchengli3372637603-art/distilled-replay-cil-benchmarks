@@ -43,7 +43,7 @@ python scripts/validate_distilled_replay.py \
   --source images
 ```
 
-严格模式会在任一旧任务目录缺失、标签越界或图片无法读取时立即失败，避免实验悄悄退化成无 replay。
+训练入口始终强制严格模式：从 task 1 开始，任一旧任务目录缺失、标签越界或图片无法读取都会立即抛出错误，避免实验悄悄退化成无 replay。`--strict-distilled-replay` 参数保留用于兼容已有启动脚本，但即使不传该参数，蒸馏 replay 仍然会严格检查。
 
 ## 环境与数据
 
