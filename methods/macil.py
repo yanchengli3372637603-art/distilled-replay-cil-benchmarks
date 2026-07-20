@@ -286,7 +286,10 @@ class Learner(BaseLearner):
             task_sizes=self.task_sizes,
             return_task_ids=True,
             source=replay_source,
-            strict=bool(self.args.get('distilled_replay_strict', False)),
+            # Distilled replay must never silently degrade to current-task-only
+            # training. Once task 1 starts, every completed old task needs a
+            # readable export or load_distilled_replay raises FileNotFoundError.
+            strict=True,
             label_mode=str(self.args.get('distilled_replay_label_mode', 'local')),
         )
         if replay_images is None or replay_labels is None or len(replay_labels) == 0:
