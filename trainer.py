@@ -4,6 +4,8 @@ import sys
 import logging
 import copy
 import time
+import json
+from pathlib import Path
 import torch
 import numpy as np
 from utils import factory
@@ -25,27 +27,42 @@ def train(args):
     seed_list = copy.deepcopy(args['seed'])
     train_device_raw, posteval_device_raw, all_devices_raw = _parse_device_spec(copy.deepcopy(args['device']))
 
+    summaries = []
     for seed in seed_list:
-        args['seed'] = seed
-        args['device'] = [train_device_raw]
+        seed_args = copy.deepcopy(args)
+        seed_args['seed'] = seed
+        seed_args['device'] = [train_device_raw]
         if posteval_device_raw is not None:
-            args['posteval_device'] = posteval_device_raw
-        args['all_cli_devices'] = all_devices_raw
-        _train(args)
+            seed_args['posteval_device'] = posteval_device_raw
+        seed_args['all_cli_devices'] = all_devices_raw
+        summaries.append(_train(seed_args))
+
+    if args.get('results_file'):
+        results_path = Path(args['results_file']).expanduser().resolve()
+        results_path.parent.mkdir(parents=True, exist_ok=True)
+        with results_path.open('w', encoding='utf-8') as handle:
+            json.dump({'runs': summaries}, handle, indent=2, ensure_ascii=False)
+        print(f'Wrote structured results to {results_path}')
+    return summaries
 
 def _train(args):
-    logdir = 'logs/{}/{}_tasks'.format(args['dataset'], args['total_sessions'])
+    logdir = args.get('output_dir') or 'logs/{}/{}_tasks'.format(args['dataset'], args['total_sessions'])
     args['logdir'] = logdir
     if not os.path.exists(logdir):
         os.makedirs(logdir)
-    logfilename = os.path.join(logdir, '{}_ca:{}_msc:{}_cc:{}_rank:{}_{}_{}_{}-{}'.format(args['seed'], args["ca"], args["msc"], args["cc"], args['rank'], args["lora_type"], args['model_name'], args['optim'], args['lrate']))
+    replay_algorithm = str(args.get('replay_algorithm', 'macil')).replace(os.sep, '_')
+    replay_source = str(args.get('replay_data_source', 'distilled')).replace(os.sep, '_')
+    logfilename = os.path.join(logdir, '{}_{}_{}_ca-{}_msc-{}_cc-{}_rank-{}_{}_{}_{}-{}'.format(
+        args['seed'], replay_algorithm, replay_source, args["ca"], args["msc"], args["cc"],
+        args['rank'], args["lora_type"], args['model_name'], args['optim'], args['lrate']))
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s [%(filename)s] => %(message)s',
         handlers=[
             logging.FileHandler(filename=logfilename + '.log'),
             logging.StreamHandler(sys.stdout)
-        ]
+        ],
+        force=True,
     )
     print(logfilename)
     _set_random(args)
@@ -63,6 +80,8 @@ def _train(args):
 
 
     cnn_curve, cnn_curve_with_task, nme_curve, cnn_curve_task = {'top1': []}, {'top1': []}, {'top1': []}, {'top1': []}
+    final_forgetting = None
+    final_backward = None
     for task_id in range(data_manager.nb_tasks):
         logging.info('All params: {}'.format(count_parameters(model._network)))
         time_start = time.time()
@@ -93,6 +112,8 @@ def _train(args):
             forgetting = np.mean((np.max(model.acc_matrix, axis=1) -
                                 model.acc_matrix[:, task_id])[:task_id])
             backward = np.mean((model.acc_matrix[:, task_id] - diagonal)[:task_id])
+            final_forgetting = float(forgetting)
+            final_backward = float(backward)
 
             result_str = "Forgetting: {:.4f}\tBackward: {:.4f}".format(forgetting, backward)
             logging.info(result_str)
@@ -100,6 +121,20 @@ def _train(args):
     logging.info('Accuracy Matrix: \n {}'.format(model.acc_matrix.T.round(2)))
     logging.info('Average Accuracy: {}'.format(np.mean(cnn_curve['top1'])))
     logging.info('Last Accuracy: {}'.format(cnn_curve['top1'][-1]))
+    return {
+        'seed': int(args['seed']),
+        'algorithm': replay_algorithm,
+        'replay_source': replay_source,
+        'dataset': args['dataset'],
+        'task_top1': [float(value) for value in cnn_curve['top1']],
+        'average_accuracy': float(np.mean(cnn_curve['top1'])),
+        'last_accuracy': float(cnn_curve['top1'][-1]),
+        'forgetting': final_forgetting,
+        'backward_transfer': final_backward,
+        'accuracy_matrix': model.acc_matrix.T.round(4).tolist(),
+        'replay_audit': getattr(model, 'replay_audit', []),
+        'log_file': str(Path(logfilename + '.log').resolve()),
+    }
 
 def _set_device(args):
     device_type = args['device']

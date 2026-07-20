@@ -20,7 +20,12 @@ from models.losses import AngularPenaltySMLoss, MahalanobisLoss,compute_angle_we
 import re
 from pathlib import Path
 
-from utils.distilled_replay import DistilledReplayDataset, load_distilled_replay
+from utils.distilled_replay import (
+    DistilledReplayDataset,
+    load_distilled_replay,
+    resolve_distilled_replay_root,
+)
+from utils.replay_algorithms import ReplayAlgorithmAdapter, normalize_replay_algorithm
 from lgm_official.utils import temporarily_freeze_model, temporarily_set_grad_checkpointing
 
 
@@ -70,6 +75,12 @@ class Learner(BaseLearner):
         self._pending_lgm_task_size = None
         self._pending_lgm_test_dataset = None
         self.distilled_probe_curve = []
+        self.replay_algorithm = normalize_replay_algorithm(args.get('replay_algorithm', 'macil'))
+        self.replay_data_source = str(args.get('replay_data_source', 'distilled')).strip().lower()
+        if self.replay_data_source not in {'none', 'real', 'distilled'}:
+            raise ValueError('replay_data_source must be one of: none, real, distilled')
+        self.replay_adapter = ReplayAlgorithmAdapter(self.replay_algorithm, args)
+        self.replay_audit = []
 
     def after_task(self):
         self._old_network = self._network.copy().freeze().cpu()
@@ -89,7 +100,7 @@ class Learner(BaseLearner):
         train_dataset = data_manager.get_dataset(np.arange(self._known_classes, self._total_classes), source='train', mode='train')
         self.train_loader = DataLoader(train_dataset, batch_size=self.batch_size, shuffle=True,
                                        num_workers=self.num_workers, pin_memory=True)
-        self.replay_loader = self._build_distilled_replay_loader(data_manager)
+        self.replay_loader = self._build_replay_loader(data_manager)
         test_dataset = data_manager.get_dataset(np.arange(0, self._total_classes), source='test', mode='test')
         self.test_loader = DataLoader(test_dataset, batch_size=1, shuffle=False,
                                       num_workers=self.num_workers, pin_memory=True)
@@ -123,6 +134,22 @@ class Learner(BaseLearner):
                 old_class_mean += gap
                 self._class_means[:self._known_classes] = old_class_mean
 
+
+        # Build the conventional real-exemplar memory only after the current
+        # task is learned.  The next task will replay it at the same IPC as the
+        # distilled source, yielding a paired source-only comparison.
+        if self.replay_data_source == 'real' and self.replay_algorithm != 'none':
+            real_ipc = int(self.args.get('real_replay_ipc', self.args.get('distill_ipc', 1)))
+            if real_ipc <= 0:
+                raise ValueError('real_replay_ipc must be positive for real replay')
+            # BaseLearner uses _class_means as scratch space while herding;
+            # preserve MACIL's task-level Gaussian statistics around it.
+            saved_class_means = self._class_means
+            saved_class_covs = self._class_covs
+            self.build_rehearsal_memory(data_manager, real_ipc)
+            self._class_means = saved_class_means
+            self._class_covs = saved_class_covs
+            logging.info(f'[Replay:real] Stored {self.exemplar_size} exemplars ({real_ipc} per class).')
 
         # update mean and cov and classifier alignment
         self._compute_class_mean(data_manager, check_diff=False, oracle=False)
@@ -171,43 +198,47 @@ class Learner(BaseLearner):
         if self._should_run_distilled_linear_eval():
             self._run_distilled_linear_eval()
 
-    def _should_use_distilled_replay(self):
-        return bool(self.args.get('enable_distilled_replay', False)) and self._cur_task > 0 and self._known_classes > 0
-
-    def _build_distilled_replay_loader(self, data_manager):
-        if not self._should_use_distilled_replay():
-            return None
-
-        seed = self.args.get('seed', 'unknown')
-        replay_root = Path(self.args['logdir']) / 'lgm_official' / f'seed_{seed}'
-        replay_images, replay_labels, replay_task_ids, used_paths = load_distilled_replay(
-            base_dir=replay_root,
-            upto_task_exclusive=self._cur_task,
-            task_sizes=self.task_sizes,
-            return_task_ids=True,
+    def _should_use_replay(self):
+        enabled = bool(self.args.get('enable_replay', self.args.get('enable_distilled_replay', True)))
+        return (
+            enabled
+            and self.replay_algorithm != 'none'
+            and self.replay_data_source != 'none'
+            and self._cur_task > 0
+            and self._known_classes > 0
         )
-        if replay_images is None or replay_labels is None or len(replay_labels) == 0:
-            logging.info('[Distilled-Replay] No replay bundle found. Training will use current-task real data only.')
-            return None
 
-        train_trsf = data_manager.get_dataset(np.arange(self._known_classes, self._total_classes), source='train', mode='train').trsf
-        replay_dataset = DistilledReplayDataset(replay_images, replay_labels, trsf=train_trsf, task_ids=replay_task_ids)
-        replay_batch_size = int(self.args.get('distilled_replay_batch_size', self.batch_size))
+    def _should_use_distilled_replay(self):
+        return self._should_use_replay() and self.replay_data_source == 'distilled'
+
+    def _build_replay_loader(self, data_manager):
+        if not self._should_use_replay():
+            return None
+        if self.replay_data_source == 'real':
+            return self._build_real_replay_loader(data_manager)
+        return self._build_distilled_replay_loader(data_manager)
+
+    def _make_replay_loader(self, replay_dataset, replay_labels):
+        replay_labels = torch.as_tensor(replay_labels).long()
+        replay_batch_size = int(self.args.get('replay_batch_size', self.args.get('distilled_replay_batch_size', self.batch_size)))
         sampler = None
         shuffle = True
-        if bool(self.args.get('distilled_replay_class_balanced', True)):
+        if bool(self.args.get('replay_class_balanced', self.args.get('distilled_replay_class_balanced', True))):
             unique_labels, counts = torch.unique(replay_labels, return_counts=True)
             inv_freq = {int(lbl.item()): 1.0 / float(cnt.item()) for lbl, cnt in zip(unique_labels, counts)}
             sample_weights = torch.tensor([inv_freq[int(lbl.item())] for lbl in replay_labels], dtype=torch.double)
             current_task_size = int(self.task_sizes[-1]) if len(self.task_sizes) > 0 else max(1, self.class_num)
             default_repeat = max(1, int(np.ceil(max(1, self._known_classes) / max(1, current_task_size))))
-            replay_repeat = int(self.args.get('distilled_replay_repeat_factor', default_repeat))
+            replay_repeat = int(self.args.get('replay_repeat_factor', self.args.get('distilled_replay_repeat_factor', default_repeat)))
             num_samples = int(len(replay_dataset) * max(1, replay_repeat))
             sampler = WeightedRandomSampler(sample_weights, num_samples=num_samples, replacement=True)
             shuffle = False
-            logging.info(f'[Distilled-Replay] Using class-balanced replay sampler with repeat_factor={max(1, replay_repeat)} and num_samples={num_samples}.')
+            logging.info(
+                f'[Replay:{self.replay_data_source}] Using class-balanced sampler '
+                f'with repeat_factor={max(1, replay_repeat)} and num_samples={num_samples}.'
+            )
 
-        replay_loader = DataLoader(
+        return DataLoader(
             replay_dataset,
             batch_size=max(1, replay_batch_size),
             shuffle=shuffle if sampler is None else False,
@@ -216,9 +247,70 @@ class Learner(BaseLearner):
             pin_memory=True,
             drop_last=False,
         )
-        logging.info(f'[Distilled-Replay] Loaded {len(replay_dataset)} synthetic old-class samples from {len(used_paths)} task bundles.')
+
+    def _build_real_replay_loader(self, data_manager):
+        memory = self._get_memory()
+        if memory is None or len(memory[1]) == 0:
+            raise RuntimeError(
+                'Real replay was requested but the exemplar memory is empty. '
+                'Task 0 must complete before a real-replay task starts.'
+            )
+        replay_dataset = data_manager.get_dataset([], source='train', mode='train', appendent=memory)
+        replay_labels = torch.as_tensor(replay_dataset.labels).long()
+        replay_loader = self._make_replay_loader(replay_dataset, replay_labels)
+        audit = {
+            'task': int(self._cur_task),
+            'source': 'real',
+            'algorithm': self.replay_algorithm,
+            'samples': int(len(replay_dataset)),
+            'paths': [],
+        }
+        self.replay_audit.append(audit)
+        logging.info(f'[Replay:real] Loaded {len(replay_dataset)} old-class exemplars from memory.')
+        return replay_loader
+
+    def _build_distilled_replay_loader(self, data_manager):
+        if not self._should_use_distilled_replay():
+            return None
+
+        seed = self.args.get('seed', 'unknown')
+        configured_dir = self.args.get('distilled_replay_dir')
+        if configured_dir:
+            replay_root = resolve_distilled_replay_root(configured_dir, seed=seed, dataset=self.dataset)
+        else:
+            replay_root = Path(self.args['logdir']) / 'lgm_official' / f'seed_{seed}'
+        replay_source = str(self.args.get('distilled_replay_source', 'images')).lower()
+        replay_images, replay_labels, replay_task_ids, used_paths = load_distilled_replay(
+            base_dir=replay_root,
+            upto_task_exclusive=self._cur_task,
+            task_sizes=self.task_sizes,
+            return_task_ids=True,
+            source=replay_source,
+            strict=bool(self.args.get('distilled_replay_strict', False)),
+            label_mode=str(self.args.get('distilled_replay_label_mode', 'local')),
+        )
+        if replay_images is None or replay_labels is None or len(replay_labels) == 0:
+            logging.info('[Replay:distilled] No replay export found. Training will use current-task real data only.')
+            return None
+
+        train_trsf = data_manager.get_dataset(np.arange(self._known_classes, self._total_classes), source='train', mode='train').trsf
+        replay_dataset = DistilledReplayDataset(replay_images, replay_labels, trsf=train_trsf, task_ids=replay_task_ids)
+        replay_loader = self._make_replay_loader(replay_dataset, replay_labels)
+        audit = {
+            'task': int(self._cur_task),
+            'source': 'distilled',
+            'algorithm': self.replay_algorithm,
+            'samples': int(len(replay_dataset)),
+            'paths': [str(path.resolve()) for path in used_paths],
+            'format': replay_source,
+        }
+        self.replay_audit.append(audit)
+        logging.info(
+            f'[Replay:distilled] Loaded {len(replay_dataset)} synthetic old-class samples '
+            f'directly from {len(used_paths)} task export path(s).'
+        )
         for path in used_paths:
-            logging.info(f'[Distilled-Replay]   using: {path}')
+            logging.info(f'[Replay:distilled]   using: {path.resolve()}')
         return replay_loader
 
     def _build_lgm_config(self):
@@ -1100,7 +1192,11 @@ class Learner(BaseLearner):
                 enabled.add(name)
         logging.info(f"Parameters to be updated: {enabled}")
         if self.replay_loader is not None:
-            logging.info(f'[Distilled-Replay] Replay batches per epoch: {len(self.replay_loader)}')
+            logging.info(
+                f'[Replay] algorithm={self.replay_algorithm}, source={self.replay_data_source}, '
+                f'batches_per_epoch={len(self.replay_loader)}'
+            )
+        self.replay_adapter.sync_ema(self._network)
 
         prog_bar = tqdm(range(self.run_epoch))
 
@@ -1117,7 +1213,14 @@ class Learner(BaseLearner):
         replay_patch_kd_weight = float(self.args.get('distilled_replay_patch_kd_weight', 0.0))
         replay_full_head = bool(self.args.get('distilled_replay_full_head', True))
 
-        guidance_enable = bool(self.args.get('distilled_guidance_enable', False)) and self.replay_loader is not None and self._cur_task > 0
+        # MACIL's Pareto guidance is retained as the legacy objective.  Mixing
+        # it into ER-ACE/DER++/CLS-ER would confound the method comparison.
+        guidance_enable = (
+            self.replay_algorithm == 'macil'
+            and bool(self.args.get('distilled_guidance_enable', False))
+            and self.replay_loader is not None
+            and self._cur_task > 0
+        )
         guidance_beta = float(self.args.get('distilled_guidance_beta', 0.5))
         guidance_aux_weight = float(self.args.get('distilled_guidance_aux_weight', 0.0))
         guidance_mode = str(self.args.get('distilled_guidance_mode', 'uniform')).lower()
@@ -1157,7 +1260,16 @@ class Learner(BaseLearner):
                 logits = output['logits']
                 features = output['features']
                 patch_tokens = output['patch_tokens']
-                cls_loss = loss_cos(logits, local_targets)
+                if self.replay_algorithm in {'er', 'derpp', 'clser'}:
+                    # Standard replay methods classify current samples against
+                    # every observed class. ER-ACE intentionally keeps the
+                    # task-local denominator below (its asymmetric CE mask).
+                    train_logits = self._network(features, fc_only=True)
+                    train_targets = targets
+                else:
+                    train_logits = logits
+                    train_targets = local_targets
+                cls_loss = loss_cos(train_logits, train_targets)
                 loss = cls_loss
                 cls_meter += float(cls_loss.detach().item())
                 main_steps += 1
@@ -1241,7 +1353,28 @@ class Learner(BaseLearner):
                                 guidance_weight_entropy_meter += float(ent.item())
                             guidance_steps += 1
 
-                    if (not guidance_enable) or guidance_aux_weight > 0:
+                    if self.replay_algorithm not in {'macil', 'none'}:
+                        replay_global_logits = self._network.interface(replay_inputs)
+                        old_logits = None
+                        if self.replay_algorithm == 'derpp':
+                            if self._old_network is None:
+                                raise RuntimeError('DER++ replay requires the frozen previous-task network')
+                            with torch.no_grad():
+                                old_logits = self._old_network.interface(replay_inputs)
+                        replay_result = self.replay_adapter.compute(
+                            network=self._network,
+                            replay_inputs=replay_inputs,
+                            replay_logits=replay_global_logits,
+                            replay_targets=replay_targets,
+                            classification_loss=loss_cos,
+                            known_classes=self._known_classes,
+                            old_logits=old_logits,
+                        )
+                        replay_aux_objective = replay_result.loss
+                        replay_loss_meter += float(replay_result.label_loss.detach().item())
+                        replay_kd_meter += float(replay_result.consistency_loss.detach().item())
+
+                    if self.replay_algorithm == 'macil' and ((not guidance_enable) or guidance_aux_weight > 0):
                         replay_global_logits = self._network.interface(replay_inputs)
                         replay_student_old_logits = replay_global_logits[:, :self._known_classes]
                         ce_logits = replay_global_logits if replay_full_head else replay_student_old_logits
@@ -1311,11 +1444,12 @@ class Learner(BaseLearner):
                         step_loss_value += float(replay_aux_objective.item())
 
                 optimizer.step()
+                self.replay_adapter.update_after_step(self._network)
                 losses += step_loss_value
 
-                _, preds = torch.max(logits, dim=1)
-                correct += preds.eq(local_targets.expand_as(preds)).cpu().sum()
-                total += len(local_targets)
+                _, preds = torch.max(train_logits, dim=1)
+                correct += preds.eq(train_targets.expand_as(preds)).cpu().sum()
+                total += len(train_targets)
 
             scheduler.step()
             train_acc = np.around(tensor2numpy(correct) * 100 / max(total, 1), decimals=2)
