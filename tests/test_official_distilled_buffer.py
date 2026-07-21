@@ -1,3 +1,4 @@
+import json
 import sys
 import types
 
@@ -35,6 +36,46 @@ def test_catalog_strictly_reads_and_offsets_generated_pngs(tmp_path):
     assert replaced.dtype == examples.dtype
     assert torch.all(replaced.flatten(1).sum(1) > 0)
     assert catalog.num_images == 4
+    assert catalog.global_to_task_local(0) == (0, 0)
+    assert catalog.global_to_task_local(1) == (0, 1)
+    assert catalog.global_to_task_local(2) == (1, 0)
+    assert catalog.global_to_task_local(3) == (1, 1)
+    assert 'task_00' in str(catalog.paths_by_task_local[(0, 0)][0])
+    assert 'task_01' in str(catalog.paths_by_task_local[(1, 0)][0])
+
+
+def test_class_filenames_override_stale_manifest_for_local_labels(tmp_path):
+    _write_exports(tmp_path, [1])
+    per_class = tmp_path / 'task_00' / 'per_class'
+    Image.fromarray(np.full((8, 8, 3), 77, dtype=np.uint8)).save(
+        per_class / 'class_000_ipc1.png'
+    )
+    (tmp_path / 'task_00' / 'manifest.json').write_text(
+        json.dumps({'labels': [0], 'label_space': 'task_local'}),
+        encoding='utf-8',
+    )
+
+    catalog = DistilledImageCatalog(
+        str(tmp_path), seed=7, dataset='seq-cifar100', task_sizes=[1]
+    )
+
+    assert catalog.num_images == 2
+    assert len(catalog.paths_by_task_local[(0, 0)]) == 2
+
+
+def test_audit_records_explicit_global_to_local_mapping(tmp_path):
+    _write_exports(tmp_path, [2, 3])
+    catalog = DistilledImageCatalog(
+        str(tmp_path), seed=7, dataset='seq-cifar100', task_sizes=[2, 3]
+    )
+
+    audit = catalog.audit_payload('complete')
+    assert audit['label_mode_on_disk'] == 'local'
+    assert audit['buffer_label_mode'] == 'global_incremental'
+    assert audit['label_mapping'] == [
+        {'task_id': 0, 'global_offset': 0, 'global_range': [0, 1], 'local_range': [0, 1]},
+        {'task_id': 1, 'global_offset': 2, 'global_range': [2, 4], 'local_range': [0, 2]},
+    ]
 
 
 def test_catalog_fails_before_training_when_a_task_is_missing(tmp_path):

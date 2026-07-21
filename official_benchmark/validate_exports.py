@@ -31,8 +31,13 @@ def main():
     )
     print(f'OK: {catalog.num_images} readable PNGs')
     print(f'root: {catalog.root}')
-    for path in catalog.per_class_dirs:
-        print(f'using: {path}')
+    for task_id, path in enumerate(catalog.per_class_dirs):
+        offset = catalog.task_offsets[task_id]
+        size = catalog.task_sizes[task_id]
+        print(
+            f'using: task={task_id}, local=0..{size - 1}, '
+            f'global={offset}..{offset + size - 1}, path={path}'
+        )
 
 
 if __name__ == '__main__':

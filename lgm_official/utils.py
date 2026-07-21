@@ -61,7 +61,12 @@ def save_distilled_bundle(images: torch.Tensor, labels: torch.Tensor, out_dir: U
         idx = counts[cls]
         counts[cls] += 1
         save_image_tensor(img, per_class/f'class_{cls:03d}_ipc{idx}.png')
-    manifest = dict(num_images=int(len(images)), labels=[int(x) for x in labels.detach().cpu().tolist()], step=step)
+    manifest = dict(
+        num_images=int(len(images)),
+        labels=[int(x) for x in labels.detach().cpu().tolist()],
+        label_space='task_local',
+        step=step,
+    )
     manifest.update(metadata)
     save_manifest(out_dir/'manifest.json', **manifest)
 
