@@ -1,0 +1,3 @@
+[submodule "third_party/mammoth"]
+	path = third_party/mammoth
+	url = https://github.com/aimagelab/mammoth.git

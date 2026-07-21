@@ -139,6 +139,14 @@ def write_markdown(path: Path, rows, deltas):
 
 
 def main():
+    raise SystemExit(
+        'This legacy script adapts replay losses inside MACIL and is not a '
+        'source-only comparison of official methods. Use '
+        'official_benchmark/run_paired_benchmark.py instead.'
+    )
+
+    # Kept below only to make old result files auditable; this path is
+    # intentionally unreachable for new experiments.
     args = parse_args()
     repo_root = Path(__file__).resolve().parents[1]
     config_path = (repo_root / args.config).resolve() if not Path(args.config).is_absolute() else Path(args.config)
