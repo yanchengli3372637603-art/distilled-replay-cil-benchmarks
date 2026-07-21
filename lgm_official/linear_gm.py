@@ -321,6 +321,8 @@ class LinearGMForMACIL:
             ipc=int(self.cfg.ipc),
             class_ipc=[int(x) for x in class_ipc],
             num_classes=int(self.num_classes),
+            label_space='task_local',
+            label_offset=int(self.label_offset),
             gm_target=str(getattr(self.cfg, 'gm_target', 'linear')),
             adapter_last_blocks=int(getattr(self.cfg, 'adapter_last_blocks', 1)),
             adaptive_history=self.adaptive_history,

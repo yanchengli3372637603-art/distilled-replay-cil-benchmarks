@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
@@ -71,7 +72,7 @@ def _select_per_class_dir(task_dir: Path) -> Tuple[Path, List[Path]]:
     )
 
 
-def _manifest_labels(export_dir: Path, count: int) -> Optional[List[int]]:
+def _manifest_labels(export_dir: Path) -> Optional[List[int]]:
     manifest_path = export_dir / 'manifest.json'
     if not manifest_path.is_file():
         return None
@@ -82,10 +83,8 @@ def _manifest_labels(export_dir: Path, count: int) -> Optional[List[int]]:
     labels = payload.get('labels')
     if labels is None:
         return None
-    if not isinstance(labels, list) or len(labels) != count:
-        raise ValueError(
-            f'{manifest_path} labels must be a list with {count} entries'
-        )
+    if not isinstance(labels, list):
+        raise ValueError(f'{manifest_path} labels must be a list')
     return [int(label) for label in labels]
 
 
@@ -109,9 +108,19 @@ class DistilledImageCatalog:
             raise ValueError('label mode must be local or global')
         self.root = resolve_export_root(configured_root, self.seed, self.dataset)
         self.audit_file = Path(audit_file).expanduser().resolve() if audit_file else None
-        self.paths_by_label: Dict[int, List[Path]] = defaultdict(list)
+        self.task_offsets: List[int] = []
+        offset = 0
+        for task_size in self.task_sizes:
+            self.task_offsets.append(offset)
+            offset += task_size
+        self.total_classes = offset
+        # Keep the on-disk task-local namespace explicit. In particular,
+        # class_000 below task_01 must never be merged with class_000 below
+        # task_00. Mammoth labels are converted back to (task, local label)
+        # only when a buffer batch is written.
+        self.paths_by_task_local: Dict[Tuple[int, int], List[Path]] = defaultdict(list)
         self.per_class_dirs: List[Path] = []
-        self._next_by_label: Counter[int] = Counter()
+        self._next_by_task_local: Counter[Tuple[int, int]] = Counter()
         self._read_counts: Counter[str] = Counter()
         self._cache: Dict[Tuple[str, int, int], torch.Tensor] = {}
         self._replacement_count = 0
@@ -122,20 +131,37 @@ class DistilledImageCatalog:
         for task_id, task_size in enumerate(self.task_sizes):
             task_dir = self.root / f'task_{task_id:02d}'
             per_class, paths = _select_per_class_dir(task_dir)
-            labels_from_manifest = _manifest_labels(per_class.parent, len(paths))
             self.per_class_dirs.append(per_class.resolve())
 
+            filename_matches = [CLASS_PATTERN.search(path.stem) for path in paths]
+            if all(match is not None for match in filename_matches):
+                # Generated per_class PNG filenames are authoritative. A
+                # manifest describes tensor save order, which is not
+                # necessarily the same as lexicographic path order after
+                # adaptive IPC changes; stale PNGs can also make its length
+                # differ. Neither case should corrupt valid local labels.
+                labels_from_manifest = None
+                label_source = 'filename'
+            elif not any(match is not None for match in filename_matches):
+                labels_from_manifest = _manifest_labels(per_class.parent)
+                if labels_from_manifest is None or len(labels_from_manifest) != len(paths):
+                    raise ValueError(
+                        f'{per_class} filenames do not contain class_XXX labels, so '
+                        f'manifest.json must provide exactly {len(paths)} labels'
+                    )
+                label_source = 'manifest'
+            else:
+                raise ValueError(
+                    f'{per_class} mixes class_XXX filenames with unlabeled filenames; '
+                    f'use one consistent task-local format'
+                )
+
             for index, path in enumerate(paths):
-                match = CLASS_PATTERN.search(path.stem)
+                match = filename_matches[index]
                 if match is not None:
                     raw_label = int(match.group(1))
-                elif labels_from_manifest is not None:
-                    raw_label = labels_from_manifest[index]
                 else:
-                    raise ValueError(
-                        f'Cannot infer the class for {path}; use class_XXX filenames '
-                        f'or a manifest.json labels list.'
-                    )
+                    raw_label = labels_from_manifest[index]
 
                 if self.label_mode == 'local':
                     if not 0 <= raw_label < task_size:
@@ -143,7 +169,7 @@ class DistilledImageCatalog:
                             f'{path} has local label {raw_label}, expected '
                             f'[0, {task_size - 1}] for task {task_id}'
                         )
-                    global_label = class_offset + raw_label
+                    local_label = raw_label
                 else:
                     if not class_offset <= raw_label < class_offset + task_size:
                         raise ValueError(
@@ -151,7 +177,7 @@ class DistilledImageCatalog:
                             f'[{class_offset}, {class_offset + task_size - 1}] '
                             f'for task {task_id}'
                         )
-                    global_label = raw_label
+                    local_label = raw_label - class_offset
 
                 # Validate every file up front. A corrupt PNG must stop the run
                 # before the expensive training job starts.
@@ -160,21 +186,39 @@ class DistilledImageCatalog:
                         image.convert('RGB').load()
                 except (OSError, ValueError) as exc:
                     raise ValueError(f'Unreadable distilled replay image {path}: {exc}') from exc
-                self.paths_by_label[int(global_label)].append(path.resolve())
+                self.paths_by_task_local[(int(task_id), int(local_label))].append(path.resolve())
 
             missing = [
-                label for label in range(class_offset, class_offset + task_size)
-                if not self.paths_by_label[label]
+                local_label for local_label in range(task_size)
+                if not self.paths_by_task_local[(task_id, local_label)]
             ]
             if missing:
                 raise FileNotFoundError(
-                    f'{per_class} has no distilled image for global labels {missing}'
+                    f'{per_class} has no distilled image for task-local labels {missing} '
+                    f'(task={task_id}, label_source={label_source})'
                 )
             class_offset += task_size
 
     @property
     def num_images(self) -> int:
-        return sum(len(paths) for paths in self.paths_by_label.values())
+        return sum(len(paths) for paths in self.paths_by_task_local.values())
+
+    def global_to_task_local(self, global_label: int) -> Tuple[int, int]:
+        """Convert Mammoth's global incremental label to the PNG namespace."""
+
+        global_label = int(global_label)
+        if not 0 <= global_label < self.total_classes:
+            raise ValueError(
+                f'Mammoth global label {global_label} is outside '
+                f'[0, {self.total_classes - 1}]'
+            )
+        task_id = bisect_right(self.task_offsets, global_label) - 1
+        local_label = global_label - self.task_offsets[task_id]
+        if local_label >= self.task_sizes[task_id]:
+            raise ValueError(
+                f'Cannot map Mammoth global label {global_label} to task-local space'
+            )
+        return int(task_id), int(local_label)
 
     def _read_tensor(self, path: Path, height: int, width: int) -> torch.Tensor:
         key = (str(path), int(height), int(width))
@@ -202,14 +246,17 @@ class DistilledImageCatalog:
 
         height, width = int(examples.shape[-2]), int(examples.shape[-1])
         replacements = []
-        for label in label_list:
-            candidates = self.paths_by_label.get(int(label), [])
+        for global_label in label_list:
+            task_id, local_label = self.global_to_task_local(global_label)
+            key = (task_id, local_label)
+            candidates = self.paths_by_task_local.get(key, [])
             if not candidates:
                 raise FileNotFoundError(
-                    f'No distilled replay image for global label {label} below {self.root}'
+                    f'No distilled replay image for Mammoth global label {global_label}: '
+                    f'task={task_id}, local_label={local_label}, root={self.root}'
                 )
-            position = self._next_by_label[int(label)] % len(candidates)
-            self._next_by_label[int(label)] += 1
+            position = self._next_by_task_local[key] % len(candidates)
+            self._next_by_task_local[key] += 1
             replacements.append(self._read_tensor(candidates[position], height, width))
 
         self._replacement_count += len(replacements)
@@ -226,7 +273,20 @@ class DistilledImageCatalog:
             'seed': self.seed,
             'dataset': self.dataset,
             'task_sizes': list(self.task_sizes),
-            'label_mode': self.label_mode,
+            'label_mode_on_disk': self.label_mode,
+            'buffer_label_mode': 'global_incremental',
+            'label_mapping': [
+                {
+                    'task_id': task_id,
+                    'global_offset': self.task_offsets[task_id],
+                    'global_range': [
+                        self.task_offsets[task_id],
+                        self.task_offsets[task_id] + self.task_sizes[task_id] - 1,
+                    ],
+                    'local_range': [0, self.task_sizes[task_id] - 1],
+                }
+                for task_id in range(len(self.task_sizes))
+            ],
             'num_unique_images': self.num_images,
             'num_buffer_image_replacements': self._replacement_count,
             'per_class_directories': [str(path) for path in self.per_class_dirs],

@@ -57,6 +57,18 @@ DER++、X-DER 等方法的 buffer 除图像和标签外还存储与原图绑定�
 `{dataset}` 占位符。生成图会在写入官方 buffer 前缩放到官方数据集的原始输入尺寸；官方 replay
 augmentation 随后照常执行。
 
+生成端保存的是 **task-local label**：每个 `task_XX` 中的类别编号都从 0 重新开始。例如每个任务
+10 类时，`task_00/per_class/class_000_*.png` 对应 Mammoth 全局增量标签 0，而
+`task_01/per_class/class_000_*.png` 对应全局增量标签 10。读取器内部始终按
+`(task_id, local_label)` 建索引，写 buffer 时才执行：
+
+```text
+global_label -> task_id, local_label = global_label - task_global_offset
+```
+
+`--distilled-label-mode local` 是默认值。只有外部准备的 PNG 文件名本身已经是全局增量标签时，才使用
+`--distilled-label-mode global`。对生成器原生输出不要使用 `global`。
+
 正式运行前会逐个检查全部 task、全部 class 和全部 PNG。任一目录缺失、类别缺失、标签越界或图片
 损坏都会立即报错，而且检查发生在第一个真实基线训练启动之前。
 
